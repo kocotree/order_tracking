@@ -1,9 +1,13 @@
+import logging
+import time
 from datetime import datetime
 from typing import Any
 
+import httpx
 import pytest
 
 import app.adapters.order_source as order_source_module
+from app.adapters.errors import ExternalAdapterUnavailable
 from app.adapters.order_source import (
     AppCredentialFeishuOrderSource,
     FeishuOrderSourceConfig,
@@ -26,6 +30,191 @@ FIELD_TYPES = {
     "一级分类": 20,
 }
 FIELD_IDS = {name: f"fld-{index}" for index, name in enumerate(FIELD_TYPES)}
+
+
+def _http_source(monkeypatch: Any, handler: Any) -> AppCredentialFeishuOrderSource:
+    client_type = httpx.Client
+    monkeypatch.setattr(
+        order_source_module.httpx, "Client",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+    return AppCredentialFeishuOrderSource(FeishuOrderSourceConfig(
+        app_id="test-app", app_secret="test-secret", app_token="test-base",
+        table_id="test-table", view_id="test-view", field_ids=FIELD_IDS,
+    ))
+
+
+def test_middle_page_timeout_recovers_without_restarting_or_duplicating_rows(
+    monkeypatch: Any,
+) -> None:
+    tokens: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"code": 0, "tenant_access_token": "test-token"})
+        if request.url.path.endswith("/fields"):
+            return httpx.Response(200, json=_Client().get("/fields").json())
+        token = request.url.params.get("page_token")
+        tokens.append(token)
+        if tokens == [None, "next-page"]:
+            raise httpx.ReadTimeout("temporary upstream delay", request=request)
+        return httpx.Response(200, json={"code": 0, "data": {
+            "items": [{"record_id": "rec-second" if token else "rec-first", "fields": {},
+                       "last_modified_time": 1788486123000}],
+            "has_more": token is None, "page_token": "next-page" if token is None else None,
+        }})
+
+    source = _http_source(monkeypatch, handler)
+    rows = [row for page in source.read_pages(include_purchase=False) for row in page]
+
+    assert [row.record_id for row in rows] == ["rec-first", "rec-second"]
+    assert tokens == [None, "next-page", "next-page"]
+
+
+@pytest.mark.parametrize("status,code", [
+    (429, None), (500, None), (502, None), (503, None), (504, None),
+    (200, 1254290), (200, 1255040), (200, 1255001), (200, 99991400), (400, 99991400),
+    (200, 1254607), (400, 1254607),
+])
+def test_temporary_upstream_rejection_recovers(monkeypatch: Any, status: int, code: int | None
+) -> None:
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        if request.method == "POST":
+            return httpx.Response(200, json={"code": 0, "tenant_access_token": "test-token"})
+        if request.url.path.endswith("/fields"):
+            return httpx.Response(200, json=_Client().get("/fields").json())
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(status, json={"code": code, "msg": "temporary"})
+        return httpx.Response(200, json=_Client().get("/records").json())
+
+    rows = [row for page in _http_source(monkeypatch, handler).read_pages() for row in page]
+
+    assert [row.order_no for row in rows] == ["E100"]
+
+
+def test_authentication_and_known_record_reads_recover_temporary_failures(monkeypatch: Any
+) -> None:
+    counts: dict[str, int] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        stage = "auth" if request.method == "POST" else request.url.path.rsplit("/", 1)[-1]
+        counts[stage] = counts.get(stage, 0) + 1
+        if counts[stage] == 1:
+            return httpx.Response(503, text="temporary")
+        if stage == "auth":
+            return httpx.Response(200, json={"code": 0, "tenant_access_token": "test-token"})
+        if stage == "fields":
+            return httpx.Response(200, json=_Client().get("/fields").json())
+        return httpx.Response(200, json={"code": 0, "data": {"record": {
+            "record_id": stage, "last_modified_time": 1788486123000, "fields": {},
+        }}})
+
+    rows = _http_source(monkeypatch, handler).read_records(["rec-test"])
+
+    assert [row.record_id for row in rows] == ["rec-test"]
+
+
+def test_rate_limit_waits_for_retry_after(monkeypatch: Any) -> None:
+    attempts = 0
+    delays: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        if request.method == "POST":
+            return httpx.Response(200, json={"code": 0, "tenant_access_token": "test-token"})
+        if request.url.path.endswith("/fields"):
+            return httpx.Response(200, json=_Client().get("/fields").json())
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(429, headers={"Retry-After": "7"})
+        return httpx.Response(200, json=_Client().get("/records").json())
+
+    source = _http_source(monkeypatch, handler)
+    monkeypatch.setattr(time, "sleep", delays.append)
+    assert list(source.read_pages())[0][0].order_no == "E100"
+    assert delays == [7]
+
+
+@pytest.mark.parametrize("status,code", [
+    (403, 1254302), (400, 1254009), (200, 1254043), (403, 1254607),
+])
+def test_permanent_failures_stop_without_retry(monkeypatch: Any, status: int, code: int
+) -> None:
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        if request.method == "POST":
+            return httpx.Response(200, json={"code": 0, "tenant_access_token": "test-token"})
+        if request.url.path.endswith("/fields"):
+            return httpx.Response(200, json=_Client().get("/fields").json())
+        attempts += 1
+        return httpx.Response(status, json={"code": code})
+
+    with pytest.raises(ExternalAdapterUnavailable):
+        list(_http_source(monkeypatch, handler).read_pages())
+    assert attempts == 1
+
+
+def test_exhausted_page_failure_is_bounded_and_logged_without_secrets(
+    monkeypatch: Any, caplog: Any,
+) -> None:
+    # Alembic fileConfig in preceding integration tests disables existing loggers.
+    # Own this logging seam explicitly, and let monkeypatch restore its prior state.
+    logger = logging.getLogger("app.adapters.feishu_read")
+    monkeypatch.setattr(logger, "disabled", False)
+    caplog.set_level(logging.WARNING, logger=logger.name)
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        if request.method == "POST":
+            return httpx.Response(200, json={"code": 0, "tenant_access_token": "test-token"})
+        if request.url.path.endswith("/fields"):
+            return httpx.Response(200, json=_Client().get("/fields").json())
+        attempts += 1
+        return httpx.Response(200, json={"code": 1254290, "msg": "test-secret test-token"})
+
+    with pytest.raises(ExternalAdapterUnavailable):
+        list(_http_source(monkeypatch, handler).read_pages())
+
+    assert attempts == 3
+    logs = "\n".join(
+        r.getMessage() for r in caplog.records if r.name == "app.adapters.feishu_read"
+    )
+    assert "records" in logs and "1254290" in logs and "3" in logs
+    assert all(
+        value not in logs for value in ("test-secret", "test-token", "test-base", "test-table")
+    )
+
+
+@pytest.mark.parametrize("retry_after", ["120", "Wed, 01 Jan 2031 00:00:00 GMT"])
+def test_retry_after_beyond_bounded_wait_stops_instead_of_retrying_early(
+    monkeypatch: Any, retry_after: str,
+) -> None:
+    attempts = 0
+    delays: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        if request.method == "POST":
+            return httpx.Response(200, json={"code": 0, "tenant_access_token": "test-token"})
+        if request.url.path.endswith("/fields"):
+            return httpx.Response(200, json=_Client().get("/fields").json())
+        attempts += 1
+        return httpx.Response(429, headers={"Retry-After": retry_after})
+
+    source = _http_source(monkeypatch, handler)
+    monkeypatch.setattr(time, "sleep", delays.append)
+    with pytest.raises(ExternalAdapterUnavailable):
+        list(source.read_pages())
+    assert attempts == 1
+    assert delays == []
 
 
 class _Response:

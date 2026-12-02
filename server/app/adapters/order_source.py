@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from app.adapters.errors import ExternalAdapterUnavailable
+from app.adapters.feishu_read import request_json
 from app.adapters.product import JstPurchaseSource, ProductSourceError, SourcePurchaseItem
 from app.modules.order_import import SourceOrderRow
 
@@ -123,15 +124,14 @@ class AppCredentialFeishuOrderSource:
     ) -> list[SourceOrderRow]:
         try:
             with httpx.Client(base_url=self._config.base_url, timeout=30) as client:
-                response = client.post(
-                    "/open-apis/auth/v3/tenant_access_token/internal",
+                payload = request_json(
+                    client, "/open-apis/auth/v3/tenant_access_token/internal",
+                    authenticate=True,
                     json={
                         "app_id": self._config.app_id,
                         "app_secret": self._config.app_secret,
                     },
                 )
-                response.raise_for_status()
-                payload = response.json()
                 token = payload.get("tenant_access_token")
                 if payload.get("code") != 0 or not isinstance(token, str):
                     raise ExternalAdapterUnavailable("feishu_app_auth_failed")
@@ -139,14 +139,13 @@ class AppCredentialFeishuOrderSource:
                 field_names, _ = self._validate_fields(client, headers)
                 rows = []
                 for record_id in record_ids:
-                    response = client.get(
+                    payload = request_json(
+                        client,
                         f"/open-apis/bitable/v1/apps/{self._config.app_token}"
                         f"/tables/{self._config.table_id}/records/{quote(record_id, safe='')}",
                         params={"automatic_fields": "true"},
                         headers=headers,
                     )
-                    response.raise_for_status()
-                    payload = response.json()
                     if payload.get("code") != 0:
                         raise ExternalAdapterUnavailable("feishu_source_record_missing")
                     rows.append(self._parse_record(payload["data"]["record"], field_names))
@@ -163,15 +162,14 @@ class AppCredentialFeishuOrderSource:
             )
         try:
             with httpx.Client(base_url=self._config.base_url, timeout=30) as client:
-                token_response = client.post(
-                    "/open-apis/auth/v3/tenant_access_token/internal",
+                token_payload = request_json(
+                    client, "/open-apis/auth/v3/tenant_access_token/internal",
+                    authenticate=True,
                     json={
                         "app_id": self._config.app_id,
                         "app_secret": self._config.app_secret,
                     },
                 )
-                token_response.raise_for_status()
-                token_payload = token_response.json()
                 token = token_payload.get("tenant_access_token")
                 if token_payload.get("code") != 0 or not isinstance(token, str):
                     raise ExternalAdapterUnavailable("feishu_app_auth_failed")
@@ -201,14 +199,13 @@ class AppCredentialFeishuOrderSource:
                         )
                     if page_token:
                         params["page_token"] = page_token
-                    response = client.get(
+                    payload = request_json(
+                        client,
                         f"/open-apis/bitable/v1/apps/{self._config.app_token}"
                         f"/tables/{self._config.table_id}/records",
                         params=params,
                         headers=headers,
                     )
-                    response.raise_for_status()
-                    payload = response.json()
                     if payload.get("code") != 0:
                         raise ExternalAdapterUnavailable("feishu_base_read_failed")
                     data = payload.get("data") or {}
@@ -228,14 +225,13 @@ class AppCredentialFeishuOrderSource:
     def _validate_fields(
         self, client: httpx.Client, headers: dict[str, str]
     ) -> tuple[dict[str, str], str]:
-        response = client.get(
+        payload = request_json(
+            client,
             f"/open-apis/bitable/v1/apps/{self._config.app_token}"
             f"/tables/{self._config.table_id}/fields",
             params={"page_size": 500},
             headers=headers,
         )
-        response.raise_for_status()
-        payload = response.json()
         if payload.get("code") != 0:
             raise ExternalAdapterUnavailable("feishu_base_field_read_failed")
         items = (payload.get("data") or {}).get("items", [])

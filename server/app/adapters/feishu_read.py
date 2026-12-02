@@ -41,7 +41,7 @@ def request_json(
             code = value if type(value) is int else None
             if code == 0:
                 return payload
-            retryable = code in {99991400, 1254290, 1255040, 1255001}
+            retryable = code in {99991400, 1254290, 1255040, 1255001, 1254607}
         except httpx.HTTPError as error:
             failure = error
             if isinstance(error, httpx.HTTPStatusError):
@@ -62,7 +62,7 @@ def request_json(
                 isinstance(error, httpx.HTTPStatusError)
                 and (
                     error.response.status_code in {408, 429, 500, 502, 503, 504}
-                    or (error.response.status_code == 400 and code == 99991400)
+                    or (error.response.status_code == 400 and code in {99991400, 1254607})
                 )
             )
         delay = float(2**attempt)

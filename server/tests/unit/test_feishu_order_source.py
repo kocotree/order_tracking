@@ -74,6 +74,7 @@ def test_middle_page_timeout_recovers_without_restarting_or_duplicating_rows(
 @pytest.mark.parametrize("status,code", [
     (429, None), (500, None), (502, None), (503, None), (504, None),
     (200, 1254290), (200, 1255040), (200, 1255001), (200, 99991400), (400, 99991400),
+    (200, 1254607), (400, 1254607),
 ])
 def test_temporary_upstream_rejection_recovers(monkeypatch: Any, status: int, code: int | None
 ) -> None:
@@ -138,7 +139,9 @@ def test_rate_limit_waits_for_retry_after(monkeypatch: Any) -> None:
     assert delays == [7]
 
 
-@pytest.mark.parametrize("status,code", [(403, 1254302), (400, 1254009), (200, 1254043)])
+@pytest.mark.parametrize("status,code", [
+    (403, 1254302), (400, 1254009), (200, 1254043), (403, 1254607),
+])
 def test_permanent_failures_stop_without_retry(monkeypatch: Any, status: int, code: int
 ) -> None:
     attempts = 0

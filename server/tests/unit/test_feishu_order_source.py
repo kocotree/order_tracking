@@ -1,3 +1,4 @@
+import logging
 import time
 from datetime import datetime
 from typing import Any
@@ -163,6 +164,11 @@ def test_permanent_failures_stop_without_retry(monkeypatch: Any, status: int, co
 def test_exhausted_page_failure_is_bounded_and_logged_without_secrets(
     monkeypatch: Any, caplog: Any,
 ) -> None:
+    # Alembic fileConfig in preceding integration tests disables existing loggers.
+    # Own this logging seam explicitly, and let monkeypatch restore its prior state.
+    logger = logging.getLogger("app.adapters.feishu_read")
+    monkeypatch.setattr(logger, "disabled", False)
+    caplog.set_level(logging.WARNING, logger=logger.name)
     attempts = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
